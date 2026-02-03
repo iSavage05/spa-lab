@@ -1,0 +1,76 @@
+version: "3.8"
+
+# ISOLATED VERSION - Use this when running multiple Kafka projects
+# This version uses different ports and container names to avoid conflicts
+
+networks:
+  anomaly_detection_net:
+    driver: bridge
+
+services:
+
+  zookeeper-anomaly:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: zookeeper-anomaly-detection
+    networks: [anomaly_detection_net]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2182:2181"  # Changed from 2181 to 2182 to avoid conflict
+
+  kafka-anomaly:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: kafka-anomaly-detection
+    networks: [anomaly_detection_net]
+    depends_on:
+      - zookeeper-anomaly
+    ports:
+      - "9093:9092"  # Changed from 9092 to 9093 to avoid conflict
+    environment:
+      KAFKA_BROKER_ID: 2  # Changed from 1 to 2 (if other project uses 1)
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper-anomaly:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-anomaly:9092,EXTERNAL://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  producer-anomaly:
+    build: ./producer
+    container_name: producer-anomaly-detection
+    networks: [anomaly_detection_net]
+    depends_on:
+      - kafka-anomaly
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-anomaly:9092  # Internal network uses 9092
+
+  app-anomaly:
+    build: ./app
+    container_name: app-anomaly-detection
+    networks: [anomaly_detection_net]
+    depends_on:
+      - kafka-anomaly
+    ports:
+      - "8051:8050"  # Changed from 8050 to 8051 to avoid conflict
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka-anomaly:9092
+
+  spark-master-anomaly:
+    image: apache/spark:3.4.2
+    container_name: spark-master-anomaly-detection
+    networks: [anomaly_detection_net]
+    command: bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "7078:7077"  # Changed from 7077 to 7078
+      - "8081:8080"  # Changed from 8080 to 8081
+
+  spark-worker-anomaly:
+    image: apache/spark:3.4.2
+    container_name: spark-worker-anomaly-detection
+    networks: [anomaly_detection_net]
+    depends_on:
+      - spark-master-anomaly
+    command: bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master-anomaly:7077
+
