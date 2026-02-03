@@ -13,6 +13,7 @@ from confluent_kafka import Consumer
 import dash
 from dash.dependencies import Output, Input, State
 from dash import dcc, html, dash_table
+from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
 import plotly.graph_objs as go
 from plotly.subplots import make_subplots
@@ -147,65 +148,351 @@ def _compute_normal_ranges(df, features):
     return ranges
 
 
-def _generate_root_cause_explanation(row, feature_name, normal_ranges, features):
+def _compute_mutual_information(x, y, bins=10):
     """
-    Generate a human-readable root-cause explanation by comparing
-    the anomalous value to normal ranges.
+    Compute mutual information between two continuous variables using histogram-based estimation.
+    MI(X,Y) = H(X) + H(Y) - H(X,Y)
     """
-    if feature_name not in normal_ranges:
-        return f"{feature_name} contributed most to anomaly detection"
+    try:
+        # Remove NaN values
+        mask = ~(np.isnan(x) | np.isnan(y))
+        x_clean = x[mask]
+        y_clean = y[mask]
+        
+        if len(x_clean) < 3:
+            return 0.0
+        
+        # Normalize to [0, 1] for binning
+        x_norm = (x_clean - x_clean.min()) / (x_clean.max() - x_clean.min() + 1e-10)
+        y_norm = (y_clean - y_clean.min()) / (y_clean.max() - y_clean.min() + 1e-10)
+        
+        # Compute 2D histogram
+        hist_xy, _, _ = np.histogram2d(x_norm, y_norm, bins=bins)
+        hist_x, _ = np.histogram(x_norm, bins=bins)
+        hist_y, _ = np.histogram(y_norm, bins=bins)
+        
+        # Normalize to probabilities
+        hist_xy = hist_xy / (hist_xy.sum() + 1e-10)
+        hist_x = hist_x / (hist_x.sum() + 1e-10)
+        hist_y = hist_y / (hist_y.sum() + 1e-10)
+        
+        # Compute entropies
+        h_x = -np.sum(hist_x[hist_x > 0] * np.log2(hist_x[hist_x > 0] + 1e-10))
+        h_y = -np.sum(hist_y[hist_y > 0] * np.log2(hist_y[hist_y > 0] + 1e-10))
+        h_xy = -np.sum(hist_xy[hist_xy > 0] * np.log2(hist_xy[hist_xy > 0] + 1e-10))
+        
+        mi = h_x + h_y - h_xy
+        return max(0.0, float(mi))
+    except Exception:
+        return 0.0
 
-    normal = normal_ranges[feature_name]
-    actual_value = row.get(feature_name)
+
+def _compute_cross_correlation(x, y, max_lag=3):
+    """
+    Compute cross-correlation between two time series with lag analysis.
+    Returns the maximum correlation and the lag at which it occurs.
+    """
+    try:
+        # Remove NaN values
+        mask = ~(np.isnan(x) | np.isnan(y))
+        x_clean = x[mask]
+        y_clean = y[mask]
+        
+        if len(x_clean) < max_lag + 2:
+            return 0.0, 0
+        
+        # Normalize
+        x_norm = (x_clean - np.mean(x_clean)) / (np.std(x_clean) + 1e-10)
+        y_norm = (y_clean - np.mean(y_clean)) / (np.std(y_clean) + 1e-10)
+        
+        max_corr = 0.0
+        best_lag = 0
+        
+        for lag in range(-max_lag, max_lag + 1):
+            if lag < 0:
+                x_shifted = x_norm[-lag:]
+                y_shifted = y_norm[:len(x_shifted)]
+            elif lag > 0:
+                x_shifted = x_norm[:-lag] if lag > 0 else x_norm
+                y_shifted = y_norm[lag:]
+            else:
+                x_shifted = x_norm
+                y_shifted = y_norm
+            
+            if len(x_shifted) < 3:
+                continue
+            
+            corr = np.abs(np.corrcoef(x_shifted, y_shifted)[0, 1])
+            if not np.isfinite(corr):
+                corr = 0.0
+            
+            if corr > max_corr:
+                max_corr = corr
+                best_lag = lag
+        
+        return float(max_corr), best_lag
+    except Exception:
+        return 0.0, 0
+
+
+def _compute_temporal_precedence(df, anomaly_idx, feature1, feature2, window=10):
+    """
+    Determine which feature changed first before the anomaly.
+    Returns: 1 if feature1 leads, -1 if feature2 leads, 0 if unclear
+    """
+    try:
+        start_idx = max(0, anomaly_idx - window)
+        window_data = df.iloc[start_idx:anomaly_idx]
+        
+        if len(window_data) < 3:
+            return 0
+        
+        if feature1 not in window_data.columns or feature2 not in window_data.columns:
+            return 0
+        
+        f1_values = window_data[feature1].values
+        f2_values = window_data[feature2].values
+        
+        # Compute rate of change (first derivative)
+        f1_diff = np.diff(f1_values)
+        f2_diff = np.diff(f2_values)
+        
+        # Compute variance of changes (higher variance = more change)
+        f1_var = np.var(f1_diff) if len(f1_diff) > 0 else 0
+        f2_var = np.var(f2_diff) if len(f2_diff) > 0 else 0
+        
+        # Check which feature started changing earlier (earlier non-zero changes)
+        f1_early_change = np.sum(np.abs(f1_diff[:len(f1_diff)//2])) if len(f1_diff) > 0 else 0
+        f2_early_change = np.sum(np.abs(f2_diff[:len(f2_diff)//2])) if len(f2_diff) > 0 else 0
+        
+        if f1_early_change > f2_early_change * 1.2:
+            return 1  # feature1 leads
+        elif f2_early_change > f1_early_change * 1.2:
+            return -1  # feature2 leads
+        else:
+            return 0  # unclear
+    except Exception:
+        return 0
+
+
+def _identify_root_cause_feature(row, plant_type, normal_ranges, features, feature_contributions, 
+                                  anomaly_shape, full_data_df, anomaly_idx):
+    """
+    Mathematical root cause attribution using:
+    1. Cross-correlation analysis (temporal relationships)
+    2. Mutual Information (information-theoretic dependencies)
+    3. Temporal precedence (which feature changed first)
+    4. Statistical deviation (z-scores)
+    5. Anomaly shape-aware analysis
+    
+    Returns the feature most likely to be the root cause based on mathematical evidence.
+    """
+    if not normal_ranges or not features or len(features) < 2:
+        if feature_contributions:
+            return max(feature_contributions, key=feature_contributions.get)
+        return None
+    
+    # Step 1: Identify the most anomalous feature (target)
+    anomalous_feature = None
+    max_deviation = 0
+    feature_deviations = {}
+    
+    for feat in features:
+        if feat not in normal_ranges or feat not in row:
+            continue
+        normal = normal_ranges[feat]
+        actual = row.get(feat)
+        if actual is None or not np.isfinite(actual):
+            continue
+        
+        mean_val = normal["mean"]
+        std_val = normal["std"]
+        if std_val > 0:
+            z_score = abs((actual - mean_val) / std_val)
+            feature_deviations[feat] = z_score
+            if z_score > max_deviation:
+                max_deviation = z_score
+                anomalous_feature = feat
+    
+    if anomalous_feature is None:
+        if feature_contributions:
+            return max(feature_contributions, key=feature_contributions.get)
+        return None
+    
+    # Step 2: Compute root cause scores for all other features
+    candidate_features = [f for f in features if f != anomalous_feature]
+    root_cause_scores = {}
+    
+    # Get historical data for correlation analysis
+    historical_data = None
+    if full_data_df is not None and len(full_data_df) > 20:
+        historical_data = full_data_df.copy()
+        # Use last 100 points for correlation analysis
+        historical_data = historical_data.tail(100)
+    
+    for candidate in candidate_features:
+        if candidate not in normal_ranges or candidate not in row:
+            continue
+        
+        score = 0.0
+        normal = normal_ranges[candidate]
+        actual = row.get(candidate)
+        
+        if actual is None or not np.isfinite(actual):
+            continue
+        
+        # Component 1: Statistical deviation (z-score) - weight: 0.25
+        mean_val = normal["mean"]
+        std_val = normal["std"]
+        if std_val > 0:
+            z_score = abs((actual - mean_val) / std_val)
+            score += z_score * 0.25
+        
+        # Component 2: Cross-correlation with anomalous feature - weight: 0.30
+        if historical_data is not None:
+            try:
+                if anomalous_feature in historical_data.columns and candidate in historical_data.columns:
+                    x_series = historical_data[anomalous_feature].values
+                    y_series = historical_data[candidate].values
+                    max_corr, lag = _compute_cross_correlation(y_series, x_series, max_lag=3)
+                    # Positive lag means candidate leads anomalous feature (good for root cause)
+                    lag_bonus = 1.0 if lag < 0 else (0.7 if lag == 0 else 0.4)
+                    score += max_corr * lag_bonus * 0.30
+            except Exception:
+                pass
+        
+        # Component 3: Mutual Information - weight: 0.20
+        if historical_data is not None:
+            try:
+                if anomalous_feature in historical_data.columns and candidate in historical_data.columns:
+                    x_series = historical_data[anomalous_feature].values
+                    y_series = historical_data[candidate].values
+                    mi = _compute_mutual_information(y_series, x_series)
+                    # Normalize MI (typically 0-2 for continuous vars)
+                    mi_normalized = min(mi / 2.0, 1.0)
+                    score += mi_normalized * 0.20
+            except Exception:
+                pass
+        
+        # Component 4: Temporal precedence - weight: 0.15
+        if full_data_df is not None and anomaly_idx is not None:
+            try:
+                precedence = _compute_temporal_precedence(full_data_df, anomaly_idx, candidate, anomalous_feature)
+                if precedence > 0:  # Candidate leads
+                    score += 0.15
+                elif precedence < 0:  # Anomalous feature leads (candidate is less likely)
+                    score += 0.05
+            except Exception:
+                pass
+        
+        # Component 5: Feature contribution from model - weight: 0.10
+        if feature_contributions:
+            contrib = feature_contributions.get(candidate, 0)
+            score += contrib * 0.10
+        
+        # Component 6: Anomaly shape-aware adjustment
+        # For spikes/dips: prefer features with high correlation
+        # For drift: prefer features with consistent trends
+        # For oscillation: prefer features with high mutual information
+        if anomaly_shape == "spike" or anomaly_shape == "dip":
+            # Prefer features with strong correlation
+            if historical_data is not None:
+                try:
+                    if anomalous_feature in historical_data.columns and candidate in historical_data.columns:
+                        x_series = historical_data[anomalous_feature].values
+                        y_series = historical_data[candidate].values
+                        corr = np.abs(np.corrcoef(x_series, y_series)[0, 1])
+                        if np.isfinite(corr):
+                            score += corr * 0.05
+                except Exception:
+                    pass
+        elif anomaly_shape == "drift":
+            # Prefer features with consistent deviation
+            if z_score > 1.0:  # Already computed above
+                score += 0.05
+        
+        root_cause_scores[candidate] = score
+    
+    # Step 3: Select root cause with highest score
+    if root_cause_scores:
+        root_cause = max(root_cause_scores, key=root_cause_scores.get)
+        # Only return if score is above threshold (0.1)
+        if root_cause_scores[root_cause] >= 0.1:
+            return root_cause
+    
+    # Fallback: use feature contributions excluding anomalous feature
+    if feature_contributions:
+        contribs_excluding_anomalous = {
+            k: v for k, v in feature_contributions.items() 
+            if k != anomalous_feature
+        }
+        if contribs_excluding_anomalous:
+            return max(contribs_excluding_anomalous, key=contribs_excluding_anomalous.get)
+    
+    # Final fallback
+    return anomalous_feature
+
+
+def _generate_root_cause_explanation(row, root_cause_feature, anomalous_feature, plant_type, 
+                                      normal_ranges, features, root_cause_score=None, 
+                                      correlation=None, mi_score=None):
+    """
+    Generate a human-readable root-cause explanation based on mathematical analysis.
+    Includes statistical evidence (correlation, mutual information, deviation).
+    """
+    if root_cause_feature not in normal_ranges:
+        return f"{root_cause_feature} identified as root cause via statistical analysis"
+
+    normal = normal_ranges[root_cause_feature]
+    actual_value = row.get(root_cause_feature)
     
     if actual_value is None or not np.isfinite(actual_value):
-        return f"{feature_name} has invalid value"
+        return f"{root_cause_feature} has invalid value"
 
-    unit = feature_units.get(feature_name, "")
+    unit = feature_units.get(root_cause_feature, "")
     unit_str = f" {unit}" if unit else ""
     
     mean_val = normal["mean"]
     p25 = normal["p25"]
     p75 = normal["p75"]
+    std_val = normal.get("std", 0)
+    
+    # Compute z-score
+    if std_val > 0:
+        z_score = abs((actual_value - mean_val) / std_val)
+    else:
+        z_score = 0
     
     # Determine if value is above or below normal
     if actual_value > p75:
         deviation_pct = ((actual_value - mean_val) / mean_val * 100) if mean_val > 0 else 0
-        explanation = (
-            f"{feature_name} is {deviation_pct:.1f}% above normal "
-            f"({actual_value:.1f}{unit_str} vs expected {p25:.1f}-{p75:.1f}{unit_str}, "
-            f"mean: {mean_val:.1f}{unit_str}). "
-            f"This suggests unusually high {feature_name.replace('_', ' ')}."
-        )
+        direction = "high"
     elif actual_value < p25:
         deviation_pct = ((mean_val - actual_value) / mean_val * 100) if mean_val > 0 else 0
-        explanation = (
-            f"{feature_name} is {deviation_pct:.1f}% below normal "
-            f"({actual_value:.1f}{unit_str} vs expected {p25:.1f}-{p75:.1f}{unit_str}, "
-            f"mean: {mean_val:.1f}{unit_str}). "
-            f"This suggests unusually low {feature_name.replace('_', ' ')}."
-        )
+        direction = "low"
     else:
-        # Value is in normal range but still anomalous (multivariate anomaly)
-        explanation = (
-            f"{feature_name} is within normal range ({actual_value:.1f}{unit_str}), "
-            f"but the combination of features is anomalous. "
-            f"Check other contributing features."
-        )
+        deviation_pct = 0
+        direction = "within normal range"
     
-    # Add context-specific insights
-    if feature_name == "power_output" and actual_value > p75:
-        explanation += " Possible causes: equipment overload, grid instability, or measurement error."
-    elif feature_name == "fuel_consumption" and actual_value > p75:
-        explanation += " Possible causes: inefficient combustion, equipment malfunction, or increased load."
-    elif feature_name == "wind_speed" and actual_value < p25:
-        explanation += " Possible causes: calm weather conditions or sensor malfunction."
-    elif feature_name == "turbine_efficiency" and actual_value < p25:
-        explanation += " Possible causes: mechanical wear, misalignment, or maintenance needed."
-    elif feature_name == "solar_radiation" and actual_value > p75:
-        explanation += " Possible causes: clear sky conditions, sensor calibration issue, or reflection."
-    elif feature_name == "panel_temperature" and actual_value > p75:
-        explanation += " Possible causes: high ambient temperature, poor ventilation, or cooling system failure."
+    # Build explanation with statistical evidence
+    explanation = f"Root cause (statistical analysis): {root_cause_feature.replace('_', ' ')} "
+    explanation += f"shows {direction} ({actual_value:.1f}{unit_str}, z-score: {z_score:.2f}). "
+    
+    # Add statistical evidence
+    if correlation is not None and correlation > 0.3:
+        explanation += f"Strong correlation ({correlation:.2f}) with {anomalous_feature.replace('_', ' ')}. "
+    
+    if mi_score is not None and mi_score > 0.1:
+        explanation += f"High mutual information ({mi_score:.2f}) indicates dependency. "
+    
+    if root_cause_score is not None:
+        explanation += f"Root cause score: {root_cause_score:.3f} (combines deviation, correlation, MI, temporal precedence). "
+    
+    # Add actionable insight
+    if root_cause_feature != anomalous_feature:
+        explanation += f"This feature's deviation likely caused the anomaly in {anomalous_feature.replace('_', ' ')}."
+    else:
+        explanation += "This feature's deviation is the primary anomaly indicator."
     
     return explanation
 
@@ -352,7 +639,7 @@ def _compute_shape_features(context_values, normal_mean=None):
 
 def _classify_anomaly_shape(shape_features):
     """
-    Classify anomaly into shape categories using rule-based logic.
+    Classify anomaly into shape categories using rule-based logic with balanced thresholds.
     
     Categories:
     - "spike": Sharp rise + sharp fall (high slopes, peak in middle)
@@ -385,28 +672,105 @@ def _classify_anomaly_shape(shape_features):
             rel_slope_before = 0
             rel_slope_after = 0
         
-        # Rule 1: Oscillation (high sign changes)
-        if sign_changes >= 3:
-            return "oscillation"
+        # Score-based approach: check all patterns and pick the best match
+        scores = {
+            "spike": 0.0,
+            "dip": 0.0,
+            "oscillation": 0.0,
+            "drift": 0.0,
+            "irregular": 0.5  # Base score for irregular
+        }
         
-        # Rule 2: Spike (sharp rise and fall, peak in middle)
-        if (rel_slope_before > 0.3 and rel_slope_after < -0.3 and 
-            0.3 <= peak_pos <= 0.7 and duration_above > duration_below):
-            return "spike"
+        # Score 1: Spike (sharp rise then fall, peak in middle)
+        spike_score = 0.0
+        if slope_before > 0 and slope_after < 0:  # Rise then fall
+            spike_score += 0.5  # Increased weight
+        if rel_slope_before > 0.05:  # Even more lenient threshold
+            spike_score += 0.3
+        if rel_slope_after < -0.05:  # Even more lenient threshold
+            spike_score += 0.3
+        if 0.1 <= peak_pos <= 0.9:  # Very lenient peak position
+            spike_score += 0.15
+        if duration_above >= duration_below * 0.5:  # Very lenient
+            spike_score += 0.1
+        # Bonus if sign changes are low (not oscillatory)
+        if sign_changes <= 2:
+            spike_score += 0.15
+        scores["spike"] = spike_score
         
-        # Rule 3: Dip (sharp fall and recovery, low values)
-        if (rel_slope_before < -0.3 and rel_slope_after > 0.3 and 
-            0.3 <= peak_pos <= 0.7 and duration_below > duration_above):
-            return "dip"
+        # Score 2: Dip (sharp fall then recovery, low values)
+        dip_score = 0.0
+        if slope_before < 0 and slope_after > 0:  # Fall then rise
+            dip_score += 0.5  # Increased weight
+        if rel_slope_before < -0.05:  # Even more lenient threshold
+            dip_score += 0.3
+        if rel_slope_after > 0.05:  # Even more lenient threshold
+            dip_score += 0.3
+        if 0.1 <= peak_pos <= 0.9:  # Very lenient trough position
+            dip_score += 0.15
+        if duration_below >= duration_above * 0.5:  # Very lenient
+            dip_score += 0.1
+        # Bonus if sign changes are low (not oscillatory)
+        if sign_changes <= 2:
+            dip_score += 0.15
+        scores["dip"] = dip_score
         
-        # Rule 4: Drift (gradual change, low variance, consistent slope direction)
-        if (variance < max_dev * 0.1 and  # Low variance relative to deviation
-            abs(slope_before) > 0 and abs(slope_after) > 0 and
-            np.sign(slope_before) == np.sign(slope_after)):  # Same direction
-            return "drift"
+        # Score 3: Oscillation (multiple sign changes, but very strict to avoid dominance)
+        oscillation_score = 0.0
+        if sign_changes >= 6:  # Very strict: need 6+ sign changes for high score
+            oscillation_score += 0.6
+        elif sign_changes >= 5:
+            oscillation_score += 0.4
+        elif sign_changes >= 4:
+            oscillation_score += 0.2
+        elif sign_changes >= 3:
+            oscillation_score += 0.05  # Very low score for 3 sign changes
+        # Require both high variance AND weak trends for oscillation
+        if variance > max_dev * 0.25 and abs(slope_before) < max_dev * 0.05 and abs(slope_after) < max_dev * 0.05:
+            oscillation_score += 0.2
+        elif variance > max_dev * 0.3:  # Very high variance alone
+            oscillation_score += 0.1
+        scores["oscillation"] = oscillation_score
         
-        # Default: irregular
-        return "irregular"
+        # Score 4: Drift (gradual monotonic change)
+        drift_score = 0.0
+        if abs(slope_before) > 0 and abs(slope_after) > 0:
+            if np.sign(slope_before) == np.sign(slope_after):  # Same direction
+                drift_score += 0.4  # Increased weight
+        if variance < max_dev * 0.25:  # More lenient: variance < 25% of max deviation
+            drift_score += 0.3
+        if abs(slope_before) > 0.03 and abs(slope_after) > 0.03:  # More lenient (was 0.05)
+            drift_score += 0.2
+        if sign_changes <= 2:  # More lenient: allow up to 2 sign changes (was 1)
+            drift_score += 0.1
+        scores["drift"] = drift_score
+        
+        # Find the shape with highest score
+        best_shape = max(scores, key=scores.get)
+        best_score = scores[best_shape]
+        
+        # If multiple shapes have similar scores, prefer more specific patterns
+        # (spike/dip/drift) over oscillation/irregular for better diversity
+        sorted_shapes = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        if len(sorted_shapes) >= 2:
+            second_best_score = sorted_shapes[1][1]
+            # If scores are very close (within 0.1), prefer specific shapes
+            if best_score - second_best_score < 0.1 and best_score >= 0.3:
+                # Prefer spike/dip/drift over oscillation/irregular when tied
+                preferred_shapes = ["spike", "dip", "drift"]
+                if sorted_shapes[0][0] in preferred_shapes and sorted_shapes[1][0] not in preferred_shapes:
+                    best_shape = sorted_shapes[0][0]
+                    best_score = sorted_shapes[0][1]
+                elif sorted_shapes[1][0] in preferred_shapes and sorted_shapes[0][0] not in preferred_shapes:
+                    best_shape = sorted_shapes[1][0]
+                    best_score = sorted_shapes[1][1]
+        
+        # Lowered threshold to 0.3 for more diversity (was 0.4)
+        if best_score >= 0.3:
+            return best_shape
+        else:
+            return "irregular"
+            
     except Exception as e:
         logging.error(f"Shape classification failed: {e}")
         return "irregular"
@@ -496,7 +860,51 @@ def perform_outlier_detection():
                 root_explanations = []
                 feature_contrib_json = []
 
+                # First pass: compute anomaly shapes (needed for root cause attribution)
+                anomaly_shapes_prelim = []
+                normal_means = {feat: normal_ranges.get(feat, {}).get("mean", col_means.get(feat, 0)) 
+                               for feat in features}
+                
                 for idx, row in outliers.iterrows():
+                    try:
+                        # Find most anomalous feature for shape analysis
+                        anomalous_feature = None
+                        max_dev = 0
+                        for feat in features:
+                            if feat in normal_ranges and feat in row:
+                                normal = normal_ranges[feat]
+                                actual = row.get(feat)
+                                if actual is not None and np.isfinite(actual):
+                                    std_val = normal["std"]
+                                    if std_val > 0:
+                                        z_score = abs((actual - normal["mean"]) / std_val)
+                                        if z_score > max_dev:
+                                            max_dev = z_score
+                                            anomalous_feature = feat
+                        
+                        if anomalous_feature is None:
+                            anomaly_shapes_prelim.append("irregular")
+                            continue
+                        
+                        # Extract temporal context and classify shape
+                        context_values, _ = _extract_temporal_context(
+                            row["timestamp"], df, anomalous_feature, window_size=5
+                        )
+                        if context_values is not None:
+                            normal_mean = normal_means.get(anomalous_feature, 0)
+                            shape_feats = _compute_shape_features(context_values, normal_mean)
+                            if shape_feats:
+                                shape_label = _classify_anomaly_shape(shape_feats)
+                                anomaly_shapes_prelim.append(shape_label)
+                            else:
+                                anomaly_shapes_prelim.append("irregular")
+                        else:
+                            anomaly_shapes_prelim.append("irregular")
+                    except Exception:
+                        anomaly_shapes_prelim.append("irregular")
+                
+                # Second pass: root cause attribution with shape information
+                for idx, (row_idx, row) in enumerate(outliers.iterrows()):
                     try:
                         x_row = row[features].values.astype(float)
                         score, contribs = _compute_feature_contributions(
@@ -507,11 +915,63 @@ def perform_outlier_detection():
                             score = float("nan")
 
                         if contribs:
-                            root_feature = max(contribs, key=contribs.get)
+                            # Find most anomalous feature
+                            anomalous_feature = None
+                            max_dev = 0
+                            for feat in features:
+                                if feat in normal_ranges and feat in row:
+                                    normal = normal_ranges[feat]
+                                    actual = row.get(feat)
+                                    if actual is not None and np.isfinite(actual):
+                                        std_val = normal["std"]
+                                        if std_val > 0:
+                                            z_score = abs((actual - normal["mean"]) / std_val)
+                                            if z_score > max_dev:
+                                                max_dev = z_score
+                                                anomalous_feature = feat
+                            
+                            if anomalous_feature is None:
+                                anomalous_feature = max(contribs, key=contribs.get)
+                            
+                            # Get anomaly shape for this row
+                            anomaly_shape = anomaly_shapes_prelim[idx] if idx < len(anomaly_shapes_prelim) else "irregular"
+                            
+                            # Find anomaly index in full dataframe
+                            anomaly_idx = None
+                            try:
+                                time_diffs = (df["timestamp"] - row["timestamp"]).abs()
+                                anomaly_idx = time_diffs.idxmin()
+                                anomaly_pos = df.index.get_loc(anomaly_idx)
+                            except Exception:
+                                pass
+                            
+                            # Mathematical root cause attribution
+                            root_feature = _identify_root_cause_feature(
+                                row, plant_type, normal_ranges, features, contribs,
+                                anomaly_shape, df, anomaly_pos
+                            )
                             contrib_payload = json.dumps(contribs)
-                            # Generate human-readable explanation
+                            
+                            # Compute correlation and MI for explanation
+                            correlation = None
+                            mi_score = None
+                            root_cause_score = None
+                            if root_feature and anomalous_feature and root_feature != anomalous_feature:
+                                try:
+                                    if len(df) > 20:
+                                        hist_data = df.tail(100)
+                                        if root_feature in hist_data.columns and anomalous_feature in hist_data.columns:
+                                            x_series = hist_data[anomalous_feature].values
+                                            y_series = hist_data[root_feature].values
+                                            correlation, _ = _compute_cross_correlation(y_series, x_series, max_lag=3)
+                                            mi_score = _compute_mutual_information(y_series, x_series)
+                                except Exception:
+                                    pass
+                            
+                            # Generate explanation with statistical evidence
                             explanation = _generate_root_cause_explanation(
-                                row, root_feature, normal_ranges, features
+                                row, root_feature, anomalous_feature, plant_type, 
+                                normal_ranges, features, root_cause_score, correlation, mi_score
                             )
                         else:
                             root_feature = None
@@ -541,17 +1001,13 @@ def perform_outlier_detection():
                     logging.warning(f"Length mismatch for {plant_type}: scores={len(anomaly_scores)}, outliers={len(outliers)}")
                     continue
 
-                # Shape Fingerprinting: Extract temporal context and classify shapes
+                # Shape Fingerprinting: Use root cause feature (already computed above)
                 anomaly_shapes = []
                 shape_features_list = []
                 
-                # Get normal mean for each feature (for shape feature computation)
-                normal_means = {feat: normal_ranges.get(feat, {}).get("mean", col_means.get(feat, 0)) 
-                               for feat in features}
-                
                 for idx, row in outliers.iterrows():
                     try:
-                        # Use root_cause_feature for shape analysis (the feature that contributed most)
+                        # Use root_cause_feature for shape analysis
                         root_feat = row.get("root_cause_feature")
                         if root_feat and root_feat in features:
                             # Extract temporal context window around this anomaly
@@ -577,12 +1033,18 @@ def perform_outlier_detection():
                                 anomaly_shapes.append("irregular")
                                 shape_features_list.append(None)
                         else:
-                            # No root cause feature identified
-                            anomaly_shapes.append("irregular")
+                            # Use preliminary shape if available
+                            if idx < len(anomaly_shapes_prelim):
+                                anomaly_shapes.append(anomaly_shapes_prelim[idx])
+                            else:
+                                anomaly_shapes.append("irregular")
                             shape_features_list.append(None)
                     except Exception as shape_exc:
                         logging.error(f"Shape fingerprinting failed for {plant_type}: {shape_exc}")
-                        anomaly_shapes.append("irregular")
+                        if idx < len(anomaly_shapes_prelim):
+                            anomaly_shapes.append(anomaly_shapes_prelim[idx])
+                        else:
+                            anomaly_shapes.append("irregular")
                         shape_features_list.append(None)
                 
                 # Ensure shape lists match DataFrame length before assignment
@@ -683,12 +1145,17 @@ def render_tab_content(active_tab):
                     "details-hydro",
                 ),
                 html.Hr(),
-                html.H4("Recent Anomalies"),
                 dbc.Row(
                     [
                         dbc.Col(
                             [
-                                html.Label("Filter by Shape:", className="me-2"),
+                                html.H4("Recent Anomalies", className="mb-3"),
+                            ],
+                            width=9,
+                        ),
+                        dbc.Col(
+                            [
+                                html.Label("Filter by Shape:", className="me-2 mb-0", style={"fontWeight": "500"}),
                                 dcc.Dropdown(
                                     id="shape-filter",
                                     options=[
@@ -701,10 +1168,11 @@ def render_tab_content(active_tab):
                                     ],
                                     value="all",
                                     clearable=False,
-                                    style={"width": "200px"},
+                                    style={"width": "100%"},
                                 ),
                             ],
                             width=3,
+                            className="d-flex align-items-end",
                         ),
                     ],
                     className="mb-3",
@@ -714,35 +1182,40 @@ def render_tab_content(active_tab):
                     columns=[
                         {"name": "Timestamp", "id": "timestamp"},
                         {"name": "Plant Type", "id": "plant_type"},
-                        {"name": "Anomaly Score", "id": "anomaly_score"},
+                        {"name": "Anomaly Score", "id": "anomaly_score", "type": "numeric", "format": {"specifier": ".3f"}},
                         {"name": "Shape", "id": "anomaly_shape"},
                         {"name": "Root Cause Feature", "id": "root_cause_feature"},
                         {"name": "Root Cause Explanation", "id": "root_cause_explanation"},
                     ],
                     data=[],
                     page_size=10,
-                    style_table={"overflowX": "auto"},
-                    style_cell={"textAlign": "left", "whiteSpace": "normal", "height": "auto"},
+                    style_table={
+                        "overflowX": "auto",
+                        "border": "1px solid #dee2e6",
+                        "borderRadius": "4px",
+                    },
+                    style_cell={
+                        "textAlign": "left",
+                        "whiteSpace": "normal",
+                        "height": "auto",
+                        "padding": "12px",
+                        "fontFamily": "Arial, sans-serif",
+                        "fontSize": "13px",
+                        "border": "1px solid #dee2e6",
+                    },
+                    style_header={
+                        "backgroundColor": "#f8f9fa",
+                        "fontWeight": "600",
+                        "border": "1px solid #dee2e6",
+                        "padding": "12px",
+                    },
+                    style_data={
+                        "border": "1px solid #dee2e6",
+                    },
                     style_data_conditional=[
                         {
-                            "if": {"filter_query": "{anomaly_score} > 0.5"},
-                            "backgroundColor": "#ffcccc",
-                        },
-                        {
-                            "if": {"filter_query": "{anomaly_shape} = spike"},
-                            "backgroundColor": "#ffeb3b",
-                        },
-                        {
-                            "if": {"filter_query": "{anomaly_shape} = dip"},
-                            "backgroundColor": "#2196f3",
-                        },
-                        {
-                            "if": {"filter_query": "{anomaly_shape} = oscillation"},
-                            "backgroundColor": "#9c27b0",
-                        },
-                        {
-                            "if": {"filter_query": "{anomaly_shape} = drift"},
-                            "backgroundColor": "#4caf50",
+                            "if": {"state": "selected"},
+                            "backgroundColor": "#e9ecef",
                         },
                     ],
                 ),
@@ -846,8 +1319,14 @@ def render_tab_content(active_tab):
     Output("anomaly-table", "data"),
     Input("tick", "n_intervals"),
     Input("shape-filter", "value"),
+    Input("main-tabs", "active_tab"),
 )
-def update_main_figures(_, shape_filter):
+def update_main_figures(_, shape_filter, active_tab):
+    """Update per-plant time series and anomaly table with shape filtering."""
+    # Only update if Plant Details tab is active, otherwise return empty figures
+    if active_tab != "tab-details":
+        empty_fig = go.Figure().update_layout(title="Switch to Plant Details tab to view")
+        return empty_fig, empty_fig, empty_fig, empty_fig, []
     """Update per-plant time series and anomaly table with shape filtering."""
     try:
         with data_lock:
@@ -860,7 +1339,9 @@ def update_main_figures(_, shape_filter):
                 ("Solar Farm", "graph-solar"),
                 ("Hydroelectric Plant", "graph-hydro"),
             ]:
-                df = pd.DataFrame(list(data_store[plant_type]["data"]))
+                # Limit data size for performance (use last 500 records)
+                data_list = list(data_store[plant_type]["data"])
+                df = pd.DataFrame(data_list[-500:]) if len(data_list) > 500 else pd.DataFrame(data_list)
                 out = data_store[plant_type]["outliers"]
 
                 if df.empty:
@@ -889,42 +1370,42 @@ def update_main_figures(_, shape_filter):
                     else:
                         out_filtered = out.copy()
                 
-                # Color code markers by shape
-                shape_colors = {
-                    "spike": "yellow",
-                    "dip": "blue",
-                    "oscillation": "purple",
-                    "drift": "green",
-                    "irregular": "red",
-                }
-                
-                for f in plant_features[plant_type]:
-                    if f not in out_filtered or "anomaly_shape" not in out_filtered.columns:
-                        continue
-                    # Group by shape for different colors
-                    unique_shapes = out_filtered["anomaly_shape"].dropna().unique() if "anomaly_shape" in out_filtered.columns else []
-                    if len(unique_shapes) == 0:
-                        unique_shapes = ["irregular"]
+                    # Color code markers by shape
+                    shape_colors = {
+                        "spike": "yellow",
+                        "dip": "blue",
+                        "oscillation": "purple",
+                        "drift": "green",
+                        "irregular": "red",
+                    }
                     
-                    for shape in unique_shapes:
-                        shape_mask = out_filtered["anomaly_shape"] == shape
-                        shape_data = out_filtered[shape_mask]
-                        if not shape_data.empty and f in shape_data.columns:
-                            traces.append(
-                                go.Scatter(
-                                    x=shape_data["timestamp"],
-                                    y=shape_data[f],
-                                    mode="markers",
-                                    marker=dict(
-                                        color=shape_colors.get(str(shape), "red"),
-                                        size=10,
-                                        symbol="circle" if shape == "spike" else "triangle-down" if shape == "dip" else "diamond" if shape == "oscillation" else "square" if shape == "drift" else "x",
-                                    ),
-                                    name=f"{f} ({shape})" if shape else f"{f} (outlier)",
+                    for f in plant_features[plant_type]:
+                        if f not in out_filtered or "anomaly_shape" not in out_filtered.columns:
+                            continue
+                        # Group by shape for different colors
+                        unique_shapes = out_filtered["anomaly_shape"].dropna().unique() if "anomaly_shape" in out_filtered.columns else []
+                        if len(unique_shapes) == 0:
+                            unique_shapes = ["irregular"]
+                        
+                        for shape in unique_shapes:
+                            shape_mask = out_filtered["anomaly_shape"] == shape
+                            shape_data = out_filtered[shape_mask]
+                            if not shape_data.empty and f in shape_data.columns:
+                                traces.append(
+                                    go.Scatter(
+                                        x=shape_data["timestamp"],
+                                        y=shape_data[f],
+                                        mode="markers",
+                                        marker=dict(
+                                            color=shape_colors.get(str(shape), "red"),
+                                            size=10,
+                                            symbol="circle" if shape == "spike" else "triangle-down" if shape == "dip" else "diamond" if shape == "oscillation" else "square" if shape == "drift" else "x",
+                                        ),
+                                        name=f"{f} ({shape})" if shape else f"{f} (outlier)",
+                                    )
                                 )
-                            )
 
-                    # Build table subset with available columns
+                    # Build table subset with available columns (only once per plant, outside feature loop)
                     table_cols = ["timestamp", "plant_type", "anomaly_score"]
                     if "anomaly_shape" in out.columns:
                         table_cols.append("anomaly_shape")
@@ -950,8 +1431,18 @@ def update_main_figures(_, shape_filter):
         if all_anomalies:
             try:
                 table_df = pd.concat(all_anomalies, ignore_index=True)
-                if "timestamp" in table_df.columns:
+                
+                # Deduplicate by timestamp + plant_type to ensure one row per unique anomaly
+                if "timestamp" in table_df.columns and "plant_type" in table_df.columns:
+                    # Convert timestamp to string for comparison if needed
+                    table_df["timestamp"] = table_df["timestamp"].astype(str)
+                    # Drop duplicates based on timestamp and plant_type, keep the first occurrence
+                    table_df = table_df.drop_duplicates(subset=["timestamp", "plant_type"], keep="first")
+                    # Sort by timestamp descending (most recent first)
                     table_df = table_df.sort_values("timestamp", ascending=False)
+                    # Limit to most recent 50 anomalies for performance
+                    table_df = table_df.head(50)
+                
                 table_data = table_df.to_dict("records")
             except Exception as e:
                 logging.error(f"Error building anomaly table: {e}")
@@ -1129,9 +1620,15 @@ def update_hydro_root_cause(click_data):
     Output("overview-health-status", "figure"),
     Output("overview-severity-dist", "figure"),
     Input("tick", "n_intervals"),
+    Input("main-tabs", "active_tab"),
 )
-def update_overview_dashboard(_):
+def update_overview_dashboard(_, active_tab):
     """Update overview dashboard with aggregate metrics."""
+    # Only update if this tab is active, otherwise return empty figures
+    if active_tab != "tab-overview":
+        empty_fig = go.Figure().update_layout(title="Switch to Overview Dashboard tab to view")
+        return empty_fig, empty_fig, empty_fig, empty_fig
+    
     with data_lock:
         metrics_data = []
         anomaly_rates = []
@@ -1139,7 +1636,9 @@ def update_overview_dashboard(_):
         severity_data = []
 
         for plant_type in plant_types:
-            df = pd.DataFrame(list(data_store[plant_type]["data"]))
+            # Limit data size for performance (use last 500 records)
+            data_list = list(data_store[plant_type]["data"])
+            df = pd.DataFrame(data_list[-500:]) if len(data_list) > 500 else pd.DataFrame(data_list)
             outliers = data_store[plant_type]["outliers"]
 
             if df.empty:
@@ -1289,15 +1788,23 @@ def update_overview_dashboard(_):
     Output("comparison-anomalies", "figure"),
     Output("comparison-correlation", "figure"),
     Input("tick", "n_intervals"),
+    Input("main-tabs", "active_tab"),
 )
-def update_comparison_dashboard(_):
+def update_comparison_dashboard(_, active_tab):
+    """Update comparison dashboard."""
+    # Only update if this tab is active, otherwise return empty figures
+    if active_tab != "tab-comparison":
+        empty_fig = go.Figure().update_layout(title="Switch to Comparison Dashboard tab to view")
+        return empty_fig, empty_fig, empty_fig
     """Update comparison dashboard."""
     with data_lock:
         power_data = []
         anomaly_comparison = []
 
         for plant_type in plant_types:
-            df = pd.DataFrame(list(data_store[plant_type]["data"]))
+            # Limit data size for performance (use last 200 records)
+            data_list = list(data_store[plant_type]["data"])
+            df = pd.DataFrame(data_list[-200:]) if len(data_list) > 200 else pd.DataFrame(data_list)
             outliers = data_store[plant_type]["outliers"]
 
             if df.empty:
@@ -1369,7 +1876,9 @@ def update_comparison_dashboard(_):
         try:
             all_data = []
             for plant_type in plant_types:
-                df = pd.DataFrame(list(data_store[plant_type]["data"]))
+                # Limit data size for performance
+                data_list = list(data_store[plant_type]["data"])
+                df = pd.DataFrame(data_list[-100:]) if len(data_list) > 100 else pd.DataFrame(data_list)
                 if not df.empty and "power_output" in df.columns:
                     all_data.append(df[["power_output", "demand"]].tail(50))
             
@@ -1407,8 +1916,14 @@ def update_comparison_dashboard(_):
     Output("trends-hourly-pattern", "figure"),
     Output("trends-anomaly-frequency", "figure"),
     Input("tick", "n_intervals"),
+    Input("main-tabs", "active_tab"),
 )
-def update_trends_dashboard(_):
+def update_trends_dashboard(_, active_tab):
+    """Update trends dashboard."""
+    # Only update if this tab is active, otherwise return empty figures
+    if active_tab != "tab-trends":
+        empty_fig = go.Figure().update_layout(title="Switch to Trends Dashboard tab to view")
+        return empty_fig, empty_fig, empty_fig
     """Update trends dashboard."""
     with data_lock:
         timeline_data = []
@@ -1514,8 +2029,14 @@ def update_trends_dashboard(_):
     Output("shape-by-plant", "figure"),
     Output("shape-features", "figure"),
     Input("tick", "n_intervals"),
+    Input("main-tabs", "active_tab"),
 )
-def update_shape_dashboard(_):
+def update_shape_dashboard(_, active_tab):
+    """Update shape analysis dashboard with shape distribution and feature analysis."""
+    # Only update if this tab is active, otherwise return empty figures
+    if active_tab != "tab-shapes":
+        empty_fig = go.Figure().update_layout(title="Switch to Shape Analysis tab to view")
+        return empty_fig, empty_fig, empty_fig
     """Update shape analysis dashboard with shape distribution and feature analysis."""
     with data_lock:
         # Collect all anomalies with shapes
